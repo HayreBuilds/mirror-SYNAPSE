@@ -15,6 +15,8 @@ Best practices applied:
 import os
 from urllib.parse import parse_qs, urlparse, urlunparse
 
+from django.core.exceptions import ImproperlyConfigured
+
 from .base import *  # noqa: F401, F403
 
 DEBUG = False
@@ -102,6 +104,56 @@ for _k in _PLACEHOLDER_KEYS:
             category=RuntimeWarning,
             stacklevel=2,
         )
+
+# ── Strip surrounding quotes from env values ──────────────────────────────────
+# Dashboards (Render, Railway, Fly) store env var values VERBATIM. Copying a
+# line out of a .env file — `DATABASE_URL="postgresql://..."` — and pasting it
+# into the value field keeps the quotes as part of the value, and nothing
+# downstream complains: urlparse('"postgresql://user@host/db') returns
+# hostname=None, so the DB HOST silently falls back to "localhost" and the
+# container dies with `connection to server at "localhost" ... refused` — a
+# traceback that points nowhere near the actual mistake.
+#
+# Strip matched leading/trailing quotes (and whitespace/newlines from sloppy
+# copy-paste) and write the cleaned value back to os.environ, so Celery,
+# Channels and anything else reading the raw env sees the fixed value too.
+_QUOTED_KEYS = (
+    "DATABASE_URL",
+    "REDIS_URL",
+    "CELERY_BROKER_URL",
+    "CELERY_RESULT_BACKEND",
+    "SECRET_KEY",
+    "JWT_SIGNING_KEY",
+    "ALLOWED_HOSTS",
+    "CORS_ALLOWED_ORIGINS",
+    "CSRF_TRUSTED_ORIGINS",
+    "FRONTEND_URL",
+    "EMAIL_HOST",
+    "EMAIL_HOST_USER",
+    "EMAIL_HOST_PASSWORD",
+    "GOOGLE_CLIENT_ID",
+    "GOOGLE_CLIENT_SECRET",
+    "GITHUB_CLIENT_ID",
+    "GITHUB_CLIENT_SECRET",
+    "GOOGLE_REDIRECT_URI",
+    "GITHUB_REDIRECT_URI",
+    "GROQ_API_KEY",
+    "NVIDIA_API_KEY",
+    "GEMINI_API_KEY",
+    "OPENROUTER_API_KEY",
+    "TAVILY_API_KEY",
+)
+for _k in _QUOTED_KEYS:
+    _raw = os.environ.get(_k)
+    if _raw is None:
+        continue
+    _clean = _raw.strip()
+    # Only strip when the SAME quote char wraps both ends — never touch a value
+    # that legitimately contains a quote (e.g. a password with a trailing ").
+    while len(_clean) >= 2 and _clean[0] == _clean[-1] and _clean[0] in "\"'":
+        _clean = _clean[1:-1].strip()
+    if _clean != _raw:
+        os.environ[_k] = _clean
 
 # ── Email (SMTP) — auto-switch to SMTP when credentials are set ───────────────
 # In production we MUST NOT silently fall back to the Django console backend
@@ -196,13 +248,25 @@ PASSWORD_HASHERS = [
 _database_url = os.environ.get("DATABASE_URL", "")
 if _database_url:
     _parsed = urlparse(_database_url)
+    # Fail LOUDLY on a malformed URL. Without this, a missing scheme or stray
+    # quote makes urlparse return hostname=None, we'd fall back to "localhost",
+    # and the only symptom is psycopg2 refusing to connect to localhost:5432 —
+    # which reads like "the database is down" instead of "the URL is wrong".
+    if not _parsed.hostname or not _parsed.scheme.startswith("postgres"):
+        raise ImproperlyConfigured(
+            "DATABASE_URL is set but not a usable Postgres URL "
+            f"(scheme={_parsed.scheme!r}, host={_parsed.hostname!r}). Expected "
+            "postgresql://USER:PASSWORD@HOST:PORT/DBNAME?sslmode=require — with "
+            "NO surrounding quotes and no line breaks. Fix it in your host's "
+            "environment settings (Render: service -> Environment) and redeploy."
+        )
     DATABASES = {
         "default": {
             "ENGINE": "django.db.backends.postgresql",
             "NAME": _parsed.path.lstrip("/"),
             "USER": _parsed.username or "",
             "PASSWORD": _parsed.password or "",
-            "HOST": _parsed.hostname or "localhost",
+            "HOST": _parsed.hostname,
             "PORT": str(_parsed.port or 5432),
             "CONN_MAX_AGE": int(os.environ.get("DB_CONN_MAX_AGE", 60)),
             "OPTIONS": {
@@ -212,6 +276,19 @@ if _database_url:
         }
     }
 else:
+    # No DATABASE_URL: the discrete DB_* vars must point somewhere real. An
+    # unset DB_HOST inherits "localhost" from base.py, which in a container
+    # means "nothing is listening" — catch that here with a message that names
+    # the fix instead of letting migrate crash 30 frames deep in psycopg2.
+    if os.environ.get("DB_HOST", "").strip() in ("", "localhost", "127.0.0.1"):
+        raise ImproperlyConfigured(
+            "No database configured for production: DATABASE_URL is unset and "
+            "DB_HOST is empty or localhost, so Django would try to reach "
+            "Postgres inside its own container. Set DATABASE_URL to your "
+            "managed Postgres connection string (Neon/Supabase/Render Postgres) "
+            "in your host's environment settings, or set DB_HOST/DB_NAME/"
+            "DB_USER/DB_PASSWORD for a self-hosted database, then redeploy."
+        )
     DATABASES["default"]["CONN_MAX_AGE"] = int(os.environ.get("DB_CONN_MAX_AGE", 60))  # type: ignore
     DATABASES["default"]["OPTIONS"] = {"connect_timeout": 10}  # type: ignore
 

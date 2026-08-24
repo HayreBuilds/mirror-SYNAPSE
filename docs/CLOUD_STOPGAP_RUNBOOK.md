@@ -242,6 +242,8 @@ every free host forbids. Your repo is **public**, so Actions minutes are
 | Symptom | Fix |
 |---|---|
 | Render deploy fails at build | Logs tab → usually a bad `DATABASE_URL` or missing `SECRET_KEY`. Fix env, then **Redeploy**. |
+| Render deploy fails right after "Build successful" | `start-web.sh` runs `migrate` first and `set -e` aborts on failure. Almost always `DATABASE_URL` unset (blueprint `sync: false` vars were skipped) or pasted **with surrounding quotes** → Django falls back to `localhost:5432` and the connection is refused. |
+| "Suspended by Free Tier Usage Exceeded" | 750 free instance hours per **workspace** per calendar month; hours accrue while the service is *awake*, not per request. Round-the-clock keep-alive pings ≈ 744 h and eat the whole budget. Both `render-keepalive.yml` and the warm step in `celery-worker.yml` are windowed to 03:00–21:59 UTC (≈590 h/month) — don't widen them, and don't run a second free service in the same workspace. |
 | `curl` health times out | Free tier cold-start (~1 min). Wait, retry. If persistent, check Render → Logs for startup errors (migration failure, wrong REDIS URL). |
 | Worker job fails in Actions | Open the failed run → the step with the error. Most common: a missing/typo'd secret name. |
 | Frontend shows API errors | Check Vercel env vars are applied to **Production** and you **Redeployed** after changing them. |

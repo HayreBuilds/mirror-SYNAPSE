@@ -9,15 +9,25 @@
 #
 # Secret required:
 #   RENDER_HEALTH_URL  (https://synapse-backend.onrender.com/api/v1/health/)
+#
+# ⚠️ FREE-HOUR BUDGET — why this does NOT run 24/7 any more:
+#   Render grants 750 free instance hours per WORKSPACE per calendar month.
+#   Hours accrue whenever the service is awake, not per request — so a ping
+#   every 5 minutes around the clock keeps it awake ~744 h/month and eats the
+#   entire allowance with ~6 h of margin. That is what suspended the service
+#   ("Suspended by Free Tier Usage Exceeded", 2026-08-24).
+#   Pinging only 03:00–21:59 UTC (06:00–00:59 in UTC+3) costs ~19 h/day
+#   ≈ 590 h/month, leaving real headroom. Cost: overnight requests eat one
+#   ~50 s cold start, which nobody is around for.
 # ============================================================
 
 name: Render Keep-Alive
 
 on:
   schedule:
-    # Every 5 minutes — well inside Render's 15-minute idle window.
-    # GitHub Actions cron is UTC.
-    - cron: '*/5 * * * *'
+    # Every 5 minutes inside the active window only (GitHub Actions cron = UTC).
+    # See the free-hour budget note above before widening this range.
+    - cron: '*/5 3-21 * * *'
   workflow_dispatch: # allow manual "ping now"
 
 concurrency:

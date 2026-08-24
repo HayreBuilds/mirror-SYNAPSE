@@ -118,8 +118,18 @@ jobs:
             || [ $? -eq 124 ]   # 124 = timeout reached = normal exit
 
       # Keep the Render free web service awake (it sleeps after 15 min idle).
+      # Windowed to 03:00-21:59 UTC on purpose: this workflow chains itself
+      # ~continuously, so an unconditional ping here keeps Render awake 24/7 and
+      # burns all 750 free instance hours/month (see render-keepalive.yml).
+      # The worker itself talks straight to Neon + Upstash and does NOT need the
+      # web service up, so skipping the ping overnight costs nothing.
       - name: Keep Render web service warm
         run: |
+          hour=$(date -u +%H)
+          if [ "$((10#$hour))" -lt 3 ] || [ "$((10#$hour))" -gt 21 ]; then
+            echo "Outside the 03:00-21:59 UTC warm window — letting Render sleep."
+            exit 0
+          fi
           curl -sf -o /dev/null "${{ secrets.RENDER_HEALTH_URL }}" || echo "Render service is waking up (normal)"
 
       # GitHub's cron scheduler is heavily throttled for this repo (observed
