@@ -43,7 +43,24 @@ logger = logging.getLogger(__name__)
 @permission_classes([AllowAny])
 @throttle_classes([])  # infra probe — must never be throttled or 429/500
 def health_check(request):
-    health = {"status": "healthy", "services": {}}
+    """Liveness probe. Shallow by default; pass ?deep=1 for dependency checks.
+
+    The shallow default is a free-tier survival requirement, not laziness.
+    Neon's free plan gives 100 CU-hours per project per month and only scales
+    the compute to zero after 5 minutes of inactivity. This endpoint is hit by
+    Render's own health check plus a keepalive cron every 5 minutes, so opening
+    a DB connection here meant Neon's compute never idled: ~186 CU-hours/month
+    against a 100 CU-hour quota, exhausted 12 days after deploy, after which
+    every connection fails with "exceeded the compute time quota".
+
+    Probing dependencies on demand keeps the diagnosis available where it's
+    useful (a human or an alerting system asking "is the DB reachable?")
+    without a cron job holding the database open around the clock.
+    """
+    deep = request.GET.get("deep", "").lower() in ("1", "true", "yes")
+    health = {"status": "healthy", "services": {}, "deep": deep}
+    if not deep:
+        return Response({"success": True, "data": health})
     try:
         connection.ensure_connection()
         health["services"]["database"] = "ok"

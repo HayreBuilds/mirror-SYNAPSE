@@ -40,7 +40,30 @@ jobs:
     permissions:
       contents: read
       actions: write   # self-chain step uses `gh workflow run`
+    env:
+      # Active window, UTC hours (inclusive). Neon's free plan allows 100
+      # CU-hours per project per month ≈ 400 h at 0.25 CU, and its compute only
+      # scales to zero after 5 min of inactivity — so a worker that drains the
+      # queue around the clock keeps Neon awake 24/7, burns ~186 CU-h and dies
+      # about 12 days in (deployed Aug 12, quota exceeded Aug 24). 06:00-17:59
+      # UTC = 09:00-20:59 in UTC+3, ~372 h/month ≈ 93 CU-h — fits with margin.
+      # Narrow this further if you add other traffic; widening it exhausts Neon
+      # again. workflow_dispatch always runs, window or not.
+      WINDOW_START: '6'
+      WINDOW_END: '17'
     steps:
+      - name: Check active window
+        id: window
+        run: |
+          hour=$((10#$(date -u +%H)))
+          if [ "$hour" -ge "${WINDOW_START}" ] && [ "$hour" -le "${WINDOW_END}" ]; then
+            echo "active=true" >> "$GITHUB_OUTPUT"
+            echo "Inside ${WINDOW_START}:00-${WINDOW_END}:59 UTC — draining."
+          else
+            echo "active=false" >> "$GITHUB_OUTPUT"
+            echo "Outside ${WINDOW_START}:00-${WINDOW_END}:59 UTC — letting Neon and Render sleep."
+          fi
+
       - uses: actions/checkout@v4
 
       - uses: actions/setup-python@v5
@@ -51,10 +74,12 @@ jobs:
 
       # Lite requirements = no torch/transformers/spaCy → fast install.
       - name: Install dependencies (lite)
+        if: steps.window.outputs.active == 'true' || github.event_name == 'workflow_dispatch'
         run: pip install -r backend/requirements.lite.txt --use-deprecated=legacy-resolver
 
       # Apply any pending migrations before processing tasks.
       - name: Migrate database
+        if: steps.window.outputs.active == 'true' || github.event_name == 'workflow_dispatch'
         working-directory: backend
         env:
           DJANGO_SETTINGS_MODULE: config.settings.production
@@ -70,6 +95,7 @@ jobs:
       # avoids fork issues on an ephemeral runner; `--without-*` skips
       # cluster chatter so startup is instant.
       - name: Run Celery worker (drain)
+        if: steps.window.outputs.active == 'true' || github.event_name == 'workflow_dispatch'
         working-directory: backend
         env:
           PYTHONPATH: ${{ github.workspace }}   # so `import ai_engine` works
@@ -118,18 +144,14 @@ jobs:
             || [ $? -eq 124 ]   # 124 = timeout reached = normal exit
 
       # Keep the Render free web service awake (it sleeps after 15 min idle).
-      # Windowed to 03:00-21:59 UTC on purpose: this workflow chains itself
-      # ~continuously, so an unconditional ping here keeps Render awake 24/7 and
-      # burns all 750 free instance hours/month (see render-keepalive.yml).
-      # The worker itself talks straight to Neon + Upstash and does NOT need the
-      # web service up, so skipping the ping overnight costs nothing.
+      # Only inside the active window: this workflow chains itself, so an
+      # unconditional ping here kept Render awake 24/7 and burned all 750 free
+      # instance hours/month (see render-keepalive.yml). The worker talks
+      # straight to Neon + Upstash and does NOT need the web service up, so
+      # skipping the ping out of hours costs nothing.
       - name: Keep Render web service warm
+        if: steps.window.outputs.active == 'true'
         run: |
-          hour=$(date -u +%H)
-          if [ "$((10#$hour))" -lt 3 ] || [ "$((10#$hour))" -gt 21 ]; then
-            echo "Outside the 03:00-21:59 UTC warm window — letting Render sleep."
-            exit 0
-          fi
           curl -sf -o /dev/null "${{ secrets.RENDER_HEALTH_URL }}" || echo "Render service is waking up (normal)"
 
       # GitHub's cron scheduler is heavily throttled for this repo (observed
@@ -138,8 +160,12 @@ jobs:
       # loop ~continuous — the concurrency group serializes runs, and public
       # repos get unlimited Actions minutes. The */10 cron stays as the
       # fallback heartbeat if a chain ever breaks.
+      #
+      # The chain stops at the window edge on purpose: an endless chain is what
+      # kept Neon's compute from ever scaling to zero. Outside the window the
+      # */10 cron still fires, sees active=false, and exits in seconds.
       - name: Chain next drain
-        if: always()
+        if: always() && steps.window.outputs.active == 'true'
         run: |
           sleep 5
           gh workflow run celery-worker.yml --ref "${{ github.ref_name }}"
